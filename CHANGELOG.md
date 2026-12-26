@@ -133,6 +133,13 @@ the confidence interval at R@5, and outside it at R@10.
   server's pgvector is too old for the vector index (0.5 or newer is
   needed).
 
+- On the pgvector backend, one payload whose `is_parent` was not a
+  boolean made every filtered search fail, and the partial index for
+  the child filter rejected such a payload on write. Anything other
+  than `true` now counts as not a parent. An existing database gets
+  the new index, and loses the old one, the next time the service
+  starts.
+
 - The live pgvector tests work in a schema of their own. They used to
   drop the `chunks` table in the server's own schema, which destroyed
   the corpus of any server the test suite was run against.
