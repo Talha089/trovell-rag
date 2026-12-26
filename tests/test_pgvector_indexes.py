@@ -18,8 +18,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from trovell.adapters import (
+    _PG_CHILDREN_INDEX,
     _PG_INDEXES,
     _PG_IS_PARENT_FALSE,
+    _PG_OLD_CHILDREN_INDEX,
     PgVectorAdapter,
 )
 
@@ -100,7 +102,8 @@ class TestPgVectorIndexDDL:
         adapter, conn = _make_pg_adapter()
         adapter.ensure_collection("documents", 4)
         assert any(
-            "idx_chunks_embedding_hnsw_children" in s
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS '
+            '"idx_chunks_embedding_hnsw_children_v2"' in s
             and "WHERE" in s
             and _PG_IS_PARENT_FALSE in s
             for s in _statements(conn)
@@ -115,7 +118,8 @@ class TestPgVectorIndexDDL:
         adapter.ensure_collection("documents", 4)
         index_ddl = next(
             s for s in _statements(conn)
-            if "idx_chunks_embedding_hnsw_children" in s
+            if 'CREATE INDEX CONCURRENTLY IF NOT EXISTS '
+            '"idx_chunks_embedding_hnsw_children_v2"' in s
         )
         cursor = MagicMock()
         cursor.fetchall.return_value = []
@@ -224,5 +228,63 @@ class TestPgVectorIndexDDL:
         # The doc_id index is a btree — it needs no extension
         # features, so it is still built.
         assert any("idx_chunks_doc_id" in s for s in statements)
-        assert not any("idx_chunks_embedding_hnsw" in s for s in statements)
+        assert not any(
+            "idx_chunks_embedding_hnsw" in s and "CREATE INDEX" in s
+            for s in statements
+        )
         assert any("pgvector" in record.message for record in caplog.records)
+
+
+class TestOldChildrenIndex:
+    """The children index of earlier releases casts `is_parent` to
+    boolean, so it rejects a payload where that is not possible."""
+
+    DROP = (
+        "DROP INDEX CONCURRENTLY IF EXISTS "
+        '"idx_chunks_embedding_hnsw_children"'
+    )
+
+    @staticmethod
+    def _fail_on(conn, prefix, name):
+        """Make the statements that start with `prefix` and hold the
+        quoted index name fail."""
+
+        def execute(statement, *args, **kwargs):
+            if statement.startswith(prefix) and f'"{name}"' in statement:
+                raise RuntimeError("canceling statement due to lock timeout")
+            result = MagicMock()
+            result.fetchone.return_value = None
+            result.fetchall.return_value = []
+            return result
+
+        conn.execute.side_effect = execute
+
+    def test_the_new_index_does_not_cast(self):
+        ddl = {name: ddl for name, ddl, _needs in _PG_INDEXES}
+        assert "::boolean" not in ddl["idx_chunks_embedding_hnsw_children_v2"]
+        assert "idx_chunks_embedding_hnsw_children" not in ddl
+
+    def test_the_old_index_is_dropped(self):
+        adapter, conn = _make_pg_adapter()
+        adapter.ensure_collection("documents", 4)
+        assert _statements(conn).count(self.DROP) == 1
+
+    def test_the_old_index_is_dropped_when_the_new_one_fails(self):
+        """No search can use the old index any more. Keeping it would
+        only keep the writes failing."""
+        adapter, conn = _make_pg_adapter()
+        self._fail_on(conn, "CREATE INDEX", _PG_CHILDREN_INDEX)
+        adapter.ensure_collection("documents", 4)
+        assert self.DROP in _statements(conn)
+
+    def test_a_failed_drop_says_that_writes_still_fail(self, caplog):
+        adapter, conn = _make_pg_adapter()
+        self._fail_on(conn, "DROP INDEX", _PG_OLD_CHILDREN_INDEX)
+        with caplog.at_level("WARNING", logger="ingest.adapters"):
+            adapter.ensure_collection("documents", 4)
+        messages = [record.getMessage() for record in caplog.records]
+        assert any(
+            "could not drop" in m
+            and "is_parent is not a boolean will still fail" in m
+            for m in messages
+        ), messages
