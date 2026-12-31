@@ -142,7 +142,7 @@ _PG_IS_PARENT_FALSE = "(payload->>'is_parent') IS DISTINCT FROM 'true'"
 # The index over that filter, and its name in earlier releases. The old
 # one has the cast in its predicate, so the filter no longer matches it,
 # and it rejects every write of a payload whose `is_parent` is not a
-# boolean. It is always dropped, even when the new one fails to build.
+# boolean. It is dropped once the new one is valid.
 _PG_CHILDREN_INDEX = "idx_chunks_embedding_hnsw_children_v2"
 _PG_OLD_CHILDREN_INDEX = "idx_chunks_embedding_hnsw_children"
 
@@ -969,16 +969,26 @@ class PgVectorAdapter:
     def _drop_old_children_index(conn) -> None:
         """Drop the children index of earlier releases.
 
-        No search can use it any more, so it goes even when the index
-        that replaces it could not be built.
+        Only once the index that replaces it is valid: until then the
+        old one stays, so a failed build does not leave the table with
+        no children index at all.
         """
         autocommit = conn.autocommit
         try:
+            # First, because the catalog queries would open a transaction.
             conn.autocommit = True
-            conn.execute(
-                "DROP INDEX CONCURRENTLY IF EXISTS "
-                f'"{_PG_OLD_CHILDREN_INDEX}"'
-            )
+            if _pg_index_valid(conn, _PG_CHILDREN_INDEX):
+                conn.execute(
+                    "DROP INDEX CONCURRENTLY IF EXISTS "
+                    f'"{_PG_OLD_CHILDREN_INDEX}"'
+                )
+            elif _pg_index_valid(conn, _PG_OLD_CHILDREN_INDEX) is not None:
+                log.error(
+                    "the %s index on chunks is not valid, so the old %s "
+                    "index is kept; until it is replaced, ingesting a "
+                    "payload whose is_parent is not a boolean will fail",
+                    _PG_CHILDREN_INDEX, _PG_OLD_CHILDREN_INDEX,
+                )
         finally:
             conn.autocommit = autocommit
 
