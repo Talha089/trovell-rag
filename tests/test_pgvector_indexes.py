@@ -245,16 +245,22 @@ class TestOldChildrenIndex:
     )
 
     @staticmethod
-    def _fail_on(conn, prefix, name):
-        """Make the statements that start with `prefix` and hold the
-        quoted index name fail."""
+    def _server(conn, indexes, fail=()):
+        """Answer the catalog query from `indexes` (name -> valid), and
+        make the statements that start with a prefix in `fail` and hold
+        its quoted index name fail."""
 
-        def execute(statement, *args, **kwargs):
-            if statement.startswith(prefix) and f'"{name}"' in statement:
-                raise RuntimeError("canceling statement due to lock timeout")
+        def execute(statement, params=(), *args, **kwargs):
+            for prefix, name in fail:
+                if statement.startswith(prefix) and f'"{name}"' in statement:
+                    raise RuntimeError("canceling statement due to lock timeout")
             result = MagicMock()
             result.fetchone.return_value = None
-            result.fetchall.return_value = []
+            result.fetchall.return_value = (
+                [(indexes[params[0]],)]
+                if "pg_index" in statement and params and params[0] in indexes
+                else []
+            )
             return result
 
         conn.execute.side_effect = execute
@@ -264,22 +270,46 @@ class TestOldChildrenIndex:
         assert "::boolean" not in ddl["idx_chunks_embedding_hnsw_children_v2"]
         assert "idx_chunks_embedding_hnsw_children" not in ddl
 
-    def test_the_old_index_is_dropped(self):
+    def test_the_old_index_is_dropped_once_the_new_one_is_valid(self):
         adapter, conn = _make_pg_adapter()
+        self._server(
+            conn, {_PG_CHILDREN_INDEX: True, _PG_OLD_CHILDREN_INDEX: True}
+        )
         adapter.ensure_collection("documents", 4)
         assert _statements(conn).count(self.DROP) == 1
 
-    def test_the_old_index_is_dropped_when_the_new_one_fails(self):
-        """No search can use the old index any more. Keeping it would
-        only keep the writes failing."""
+    @pytest.mark.parametrize("state", [
+        {_PG_OLD_CHILDREN_INDEX: True},
+        {_PG_CHILDREN_INDEX: False, _PG_OLD_CHILDREN_INDEX: True},
+    ], ids=["missing", "invalid"])
+    def test_the_old_index_is_kept_when_the_new_one_fails(self, state, caplog):
+        """A failed build must not leave the table with neither index."""
         adapter, conn = _make_pg_adapter()
-        self._fail_on(conn, "CREATE INDEX", _PG_CHILDREN_INDEX)
-        adapter.ensure_collection("documents", 4)
-        assert self.DROP in _statements(conn)
+        self._server(conn, state, fail=[("CREATE INDEX", _PG_CHILDREN_INDEX)])
+        with caplog.at_level("ERROR", logger="ingest.adapters"):
+            adapter.ensure_collection("documents", 4)
+        assert self.DROP not in _statements(conn)
+        errors = [
+            r.getMessage() for r in caplog.records if r.levelname == "ERROR"
+        ]
+        assert any(
+            f"old {_PG_OLD_CHILDREN_INDEX} index is kept" in m for m in errors
+        ), errors
+
+    def test_no_error_when_there_is_no_old_index(self, caplog):
+        adapter, conn = _make_pg_adapter()
+        self._server(conn, {}, fail=[("CREATE INDEX", _PG_CHILDREN_INDEX)])
+        with caplog.at_level("ERROR", logger="ingest.adapters"):
+            adapter.ensure_collection("documents", 4)
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
     def test_a_failed_drop_says_that_writes_still_fail(self, caplog):
         adapter, conn = _make_pg_adapter()
-        self._fail_on(conn, "DROP INDEX", _PG_OLD_CHILDREN_INDEX)
+        self._server(
+            conn,
+            {_PG_CHILDREN_INDEX: True, _PG_OLD_CHILDREN_INDEX: True},
+            fail=[("DROP INDEX", _PG_OLD_CHILDREN_INDEX)],
+        )
         with caplog.at_level("WARNING", logger="ingest.adapters"):
             adapter.ensure_collection("documents", 4)
         messages = [record.getMessage() for record in caplog.records]

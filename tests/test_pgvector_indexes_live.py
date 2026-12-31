@@ -39,7 +39,13 @@ from tests.pg_live import (
     live_dsn,
     pg_available,
 )
-from trovell.adapters import _PG_IS_PARENT_FALSE
+from trovell.adapters import (
+    _PG_CHILDREN_INDEX,
+    _PG_INDEXES,
+    _PG_IS_PARENT_FALSE,
+    _PG_OLD_CHILDREN_INDEX,
+    _pg_index_valid,
+)
 from trovell.models import ChunkRecord, SourceMetadata
 
 DIM = 4
@@ -274,3 +280,33 @@ class TestIsParentFilterLive:
         assert "idx_chunks_embedding_hnsw_children_v2" in names
         assert "idx_chunks_embedding_hnsw_children" not in names
         self._insert(adapter, 1, {"is_parent": "maybe"})
+
+    def test_the_old_children_index_is_kept_until_the_new_one_is_valid(
+        self, adapter, monkeypatch, caplog
+    ):
+        """A failed build must not leave the table with neither index,
+        and the next good build replaces the old one."""
+        old, new = _PG_OLD_CHILDREN_INDEX, _PG_CHILDREN_INDEX
+
+        def valid():
+            with adapter.pool.connection() as conn:
+                return _pg_index_valid(conn, old), _pg_index_valid(conn, new)
+
+        with adapter.pool.connection() as conn:
+            conn.execute(f"DROP INDEX {new}")
+            conn.execute(
+                f"CREATE INDEX {old} "
+                "ON chunks USING hnsw (embedding vector_cosine_ops) "
+                "WHERE COALESCE((payload->>'is_parent')::boolean, false) = false"
+            )
+        with monkeypatch.context() as patch:
+            patch.setattr("trovell.adapters._PG_INDEXES", tuple(
+                (name, f"{ddl} AND no_such_column" if name == new else ddl, needs)
+                for name, ddl, needs in _PG_INDEXES
+            ))
+            with caplog.at_level("ERROR", logger="ingest.adapters"):
+                adapter.ensure_collection("documents", DIM)
+        assert valid() == (True, None)
+        assert f"old {old} index is kept" in caplog.text
+        adapter.ensure_collection("documents", DIM)
+        assert valid() == (None, True)
