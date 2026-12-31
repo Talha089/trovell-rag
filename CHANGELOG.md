@@ -12,8 +12,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 One payload whose `is_parent` was not a boolean made every filtered
 search fail, and the partial index for the child filter rejected such a
 payload on write. Anything other than `true` now counts as not a parent.
-An existing database gets the new index, and loses the old one, the next
-time the service starts.
+An existing database gets the new index the next time the service starts,
+and the old one is dropped once the new one is valid. If the new index
+cannot be built, the old one is kept and an error is logged.
 
 ## [0.2.1] — 2026-12-26
 
